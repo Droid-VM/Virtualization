@@ -3007,6 +3007,7 @@ public:
 
     ndk::ScopedAStatus setSurface(Surface* surface, bool forCursor) override {
         getSurface(forCursor).setNativeSurface(surface);
+        if (!forCursor) noteConsumerArrived();
         return ::ndk::ScopedAStatus::ok();
     }
 
@@ -3043,6 +3044,13 @@ public:
         // the app brought back from the background showed black until the guest drew again, which
         // a guest that redraws only what changes may not do for a long while. Its last source is
         // drawn again instead.
+        //
+        // Either way the frame drawn here may be stale: crosvm skips building frames while no
+        // Surface is attached. Waking it AFTER the redraw has the current frame land on top of the
+        // stale one rather than under it.
+        auto wake = android::base::make_scope_guard([&] {
+            if (!forCursor) noteConsumerArrived();
+        });
         if (!getSurface(forCursor).hasSavedFrame() && mRedrawLastFlip) {
             mRedrawLastFlip(forCursor);
             return ::ndk::ScopedAStatus::ok();
@@ -3076,6 +3084,27 @@ public:
 
     void setRedrawLastFlip(std::function<void(bool)> redraw) { mRedrawLastFlip = std::move(redraw); }
 
+    // crosvm's wake-up for "a consumer arrived": an eventfd it owns, written whenever the app
+    // attaches the scanout Surface or asks for its saved frame. crosvm skips frames while nobody
+    // watches, and a guest that has gone idle never flushes again, so without this the arriving
+    // viewer would see whatever was last presented. -1 clears it; the context does that before
+    // crosvm closes the fd, and the mutex keeps a write from racing the clear.
+    void setConsumerEventFd(int fd) {
+        std::lock_guard lk(mConsumerEventMutex);
+        mConsumerEventFd = fd;
+    }
+    uint64_t consumerGeneration() const {
+        return mConsumerGeneration.load(std::memory_order_acquire);
+    }
+    void noteConsumerArrived() {
+        mConsumerGeneration.fetch_add(1, std::memory_order_acq_rel);
+        std::lock_guard lk(mConsumerEventMutex);
+        if (mConsumerEventFd >= 0) {
+            uint64_t one = 1;
+            (void)!write(mConsumerEventFd, &one, sizeof(one));
+        }
+    }
+
     // A screen's boot fallback (a "#boot" context, see AndroidDisplayContext) presents only while
     // its primary producer has not presented for kPrimaryHoldNs: the guest's own scanout, once it
     // exists, owns the window, and the fallback comes back if that scanout goes quiet for good.
@@ -3097,6 +3126,9 @@ private:
     ndk::ScopedFileDescriptor mCursorStream;
     std::function<void(bool)> mRedrawLastFlip;
     std::atomic<int64_t> mPrimaryPresentNs{0};
+    std::mutex mConsumerEventMutex;
+    int mConsumerEventFd = -1;
+    std::atomic<uint64_t> mConsumerGeneration{0};
 };
 
 // The display services of this process by name: a second context for a name (a "#boot" one) shares
@@ -3210,7 +3242,10 @@ struct AndroidDisplayContext {
     ~AndroidDisplayContext() {
         // The service outlives this context (other contexts of the name, the service manager):
         // its redraw must not call into a context that is gone.
-        if (!boot && disp_service) disp_service->setRedrawLastFlip(nullptr);
+        if (!boot && disp_service) {
+            disp_service->setRedrawLastFlip(nullptr);
+            disp_service->setConsumerEventFd(-1);
+        }
     }
 
     VulkanDisplayBridge* getVulkanDisplay() {
@@ -3413,6 +3448,19 @@ extern "C" bool android_display_is_vulkan_blit_available(struct AndroidDisplayCo
 extern "C" bool android_display_has_consumer(struct AndroidDisplayContext* ctx) {
     if (ctx == nullptr || ctx->disp_service == nullptr || ctx->dropBootFrame()) return false;
     return ctx->disp_service->getSurface(/* forCursor= */ false).hasNativeSurface();
+}
+
+// Only the screen's own producer is woken: a "#boot" context presents on a timer and needs no help.
+extern "C" void android_display_set_consumer_event(struct AndroidDisplayContext* ctx, int fd) {
+    if (ctx == nullptr || ctx->boot || ctx->disp_service == nullptr) return;
+    ctx->disp_service->setConsumerEventFd(fd);
+}
+
+// Moves every time the app attaches the scanout Surface or redraws its saved frame: each of those
+// is a viewer arriving, and the bool above cannot show one that arrives while it is already true.
+extern "C" uint64_t android_display_consumer_generation(struct AndroidDisplayContext* ctx) {
+    if (ctx == nullptr || ctx->disp_service == nullptr) return 0;
+    return ctx->disp_service->consumerGeneration();
 }
 
 extern "C" void android_display_release_import(struct AndroidDisplayContext* ctx,
