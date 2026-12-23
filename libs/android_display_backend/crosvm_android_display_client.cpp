@@ -3044,7 +3044,31 @@ public:
 };
 
 class DisplayService : public BnCrosvmAndroidDisplayService {
+    std::mutex mTransformMutex;
+    int32_t mUserTransform[2] = {};
+    std::atomic<uint32_t> scanoutRotation{0};
+
+    // Native window flags apply mirrors first, then a clockwise quarter turn.
+    // The user transform follows the guest rotation. One mirror reverses its sign.
+    static int32_t composeTransform(int32_t user, uint32_t guest) {
+        constexpr int32_t turns[] = {0, 4, 3, 7};
+        const int32_t flips = user & 3;
+        if (flips == 1 || flips == 2) guest = (4 - guest) & 3;
+        return turns[((user >> 2) + guest) & 3] ^ flips;
+    }
+
 public:
+    void setScanoutRotation(uint32_t rotation) {
+        std::lock_guard lk(mTransformMutex);
+        rotation &= 3;
+        for (bool cursor : {false, true}) {
+            const auto flags = composeTransform(mUserTransform[cursor], rotation);
+            (void)getSurface(cursor).setBufferTransform(flags);
+        }
+        scanoutRotation.store(rotation);
+    }
+
+
     DisplayService() = default;
     virtual ~DisplayService() = default;
 
@@ -3060,10 +3084,16 @@ public:
     }
 
     ndk::ScopedAStatus setSurfaceTransform(int32_t transform, bool forCursor) override {
-        if (auto ret = getSurface(forCursor).setBufferTransform(transform); !ret.ok()) {
+        if (transform < 0 || transform > 7) {
+            return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        }
+        std::lock_guard lk(mTransformMutex);
+        const auto flags = composeTransform(transform, scanoutRotation.load());
+        if (auto ret = getSurface(forCursor).setBufferTransform(flags); !ret.ok()) {
             return ::ndk::ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
                                                                       ret.error().message().c_str());
         }
+        mUserTransform[forCursor] = transform;
         return ::ndk::ScopedAStatus::ok();
     }
 
@@ -3114,6 +3144,7 @@ public:
         // dpi/refreshRate aren't tracked here; the app only consumes width/height for letterboxing.
         _aidl_return->dpi = 0;
         _aidl_return->refreshRate = 0;
+        _aidl_return->rotation = static_cast<int32_t>(scanoutRotation.load());
         return ::ndk::ScopedAStatus::ok();
     }
 
@@ -3429,6 +3460,12 @@ extern "C" void post_android_surface_buffer(struct AndroidDisplayContext* ctx,
                     ret.error().message().c_str());
     }
     return;
+}
+
+extern "C" void set_android_scanout_rotation(AndroidDisplayContext* ctx, uint32_t rotation) {
+    if (ctx == nullptr || ctx->disp_service == nullptr) return;
+
+    ctx->disp_service->setScanoutRotation(rotation);
 }
 
 extern "C" void set_android_surface_buffer_format(struct AndroidDisplayContext* ctx,
