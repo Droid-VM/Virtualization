@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -46,6 +47,7 @@
 #include <memory>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -595,7 +597,7 @@ private:
 
     template <typename T>
     T instanceProc(const char* name) {
-        return reinterpret_cast<T>(mHal->get_instance_proc_addr(mInstance, name));
+        return reinterpret_cast<T>(mGetInstanceProcAddr(mInstance, name));
     }
 
     template <typename T>
@@ -883,20 +885,61 @@ private:
             LOG(INFO) << "no display Vulkan blit driver configured; using CPU copy";
             return false;
         }
+        const char* loadedPath = configuredPath;
         mLibrary = dlopen(configuredPath, RTLD_NOW | RTLD_LOCAL);
         if (!mLibrary) {
-            LOG(ERROR) << "failed to load display Vulkan blit driver from " << configuredPath << ": "
-                       << dlerror();
-            return false;
+            const char* err = dlerror();
+            const std::string firstErr = err ? err : "unknown error";
+            // Android's linker namespace blocks direct dlopen of /vendor/lib64/hw/vulkan.*.so
+            // from processes in the system namespace; the platform Vulkan loader (libvulkan.so)
+            // bridges into the vendor HAL through sphal.
+            if (std::strncmp(configuredPath, "/vendor/", 8) == 0 ||
+                std::strncmp(configuredPath, "/odm/", 5) == 0) {
+                LOG(WARNING) << "failed to load display Vulkan HAL directly from "
+                             << configuredPath << " (" << firstErr
+                             << "); retrying via libvulkan.so";
+                loadedPath = "libvulkan.so";
+                mLibrary = dlopen(loadedPath, RTLD_NOW | RTLD_LOCAL);
+                if (!mLibrary) {
+                    const char* fallbackErr = dlerror();
+                    LOG(ERROR) << "failed to load display Vulkan blit driver from " << loadedPath
+                               << ": " << (fallbackErr ? fallbackErr : "unknown error");
+                    return false;
+                }
+            } else {
+                LOG(ERROR) << "failed to load display Vulkan blit driver from " << configuredPath
+                           << ": " << firstErr;
+                return false;
+            }
         }
-        LOG(INFO) << "Android display loading Vulkan blit driver from " << configuredPath;
+        LOG(INFO) << "Android display loading Vulkan blit driver from " << loadedPath;
 
-        auto* module = static_cast<HwModule*>(dlsym(mLibrary, "HMI"));
-        if (!module || !module->methods || !module->methods->open ||
-            module->methods->open(module, "vk0", reinterpret_cast<void**>(&mHal)) != 0 || !mHal ||
-            !mHal->create_instance || !mHal->get_instance_proc_addr) {
-            LOG(ERROR) << "invalid display Vulkan hwvulkan HMI";
-            return false;
+        PFN_vkCreateInstance createInstance = nullptr;
+        if (auto* module = static_cast<HwModule*>(dlsym(mLibrary, "HMI"))) {
+            if (!module->methods || !module->methods->open ||
+                module->methods->open(module, "vk0", reinterpret_cast<void**>(&mHal)) != 0 ||
+                !mHal || !mHal->create_instance || !mHal->get_instance_proc_addr) {
+                LOG(ERROR) << "invalid display Vulkan hwvulkan HMI";
+                return false;
+            }
+            createInstance = mHal->create_instance;
+            mGetInstanceProcAddr = mHal->get_instance_proc_addr;
+        } else {
+            mGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                    dlsym(mLibrary, "vkGetInstanceProcAddr"));
+            if (mGetInstanceProcAddr) {
+                createInstance = reinterpret_cast<PFN_vkCreateInstance>(
+                        mGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
+            }
+            if (!createInstance) {
+                createInstance = reinterpret_cast<PFN_vkCreateInstance>(
+                        dlsym(mLibrary, "vkCreateInstance"));
+            }
+            if (!createInstance || !mGetInstanceProcAddr) {
+                LOG(ERROR) << "display Vulkan library exports neither hwvulkan HMI nor "
+                              "vkGetInstanceProcAddr/vkCreateInstance";
+                return false;
+            }
         }
 
         VkApplicationInfo appInfo = {
@@ -911,7 +954,7 @@ private:
                 .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
                 .pApplicationInfo = &appInfo,
         };
-        if (mHal->create_instance(&instanceInfo, nullptr, &mInstance) != VK_SUCCESS) return false;
+        if (createInstance(&instanceInfo, nullptr, &mInstance) != VK_SUCCESS) return false;
 
         auto enumeratePhysicalDevices =
                 instanceProc<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
@@ -1479,6 +1522,7 @@ private:
     int64_t mNextImportId = 1;
     std::unordered_map<int64_t, ImportedImage> mImports;
 
+    PFN_vkGetInstanceProcAddr mGetInstanceProcAddr = nullptr;
     PFN_vkGetDeviceProcAddr mGetDeviceProcAddr = nullptr;
     PFN_vkGetPhysicalDeviceProperties mGetPhysicalDeviceProperties = nullptr;
     PFN_vkGetPhysicalDeviceFormatProperties2 mGetPhysicalDeviceFormatProperties2 = nullptr;
@@ -2512,6 +2556,13 @@ public:
         mNativeSurfaceReady.wait(lk, [this] { return mNativeSurface != nullptr; });
     }
 
+    // The buffer lock() hands out while no window is attached: somewhere to write a frame that is
+    // not going to be shown.
+    void sinkBuffer(ANativeWindow_Buffer* out_buffer) {
+        std::lock_guard lk(mSurfaceMutex);
+        *out_buffer = mSinkBuffer;
+    }
+
     Result<void> lock(ANativeWindow_Buffer* out_buffer) {
         std::unique_lock lk(mSurfaceMutex);
 
@@ -2993,12 +3044,37 @@ public:
 };
 
 class DisplayService : public BnCrosvmAndroidDisplayService {
+    std::mutex mTransformMutex;
+    int32_t mUserTransform[2] = {};
+    std::atomic<uint32_t> scanoutRotation{0};
+
+    // Native window flags apply mirrors first, then a clockwise quarter turn.
+    // The user transform follows the guest rotation. One mirror reverses its sign.
+    static int32_t composeTransform(int32_t user, uint32_t guest) {
+        constexpr int32_t turns[] = {0, 4, 3, 7};
+        const int32_t flips = user & 3;
+        if (flips == 1 || flips == 2) guest = (4 - guest) & 3;
+        return turns[((user >> 2) + guest) & 3] ^ flips;
+    }
+
 public:
+    void setScanoutRotation(uint32_t rotation) {
+        std::lock_guard lk(mTransformMutex);
+        rotation &= 3;
+        for (bool cursor : {false, true}) {
+            const auto flags = composeTransform(mUserTransform[cursor], rotation);
+            (void)getSurface(cursor).setBufferTransform(flags);
+        }
+        scanoutRotation.store(rotation);
+    }
+
+
     DisplayService() = default;
     virtual ~DisplayService() = default;
 
     ndk::ScopedAStatus setSurface(Surface* surface, bool forCursor) override {
         getSurface(forCursor).setNativeSurface(surface);
+        if (!forCursor) noteConsumerArrived();
         return ::ndk::ScopedAStatus::ok();
     }
 
@@ -3008,10 +3084,16 @@ public:
     }
 
     ndk::ScopedAStatus setSurfaceTransform(int32_t transform, bool forCursor) override {
-        if (auto ret = getSurface(forCursor).setBufferTransform(transform); !ret.ok()) {
+        if (transform < 0 || transform > 7) {
+            return ::ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        }
+        std::lock_guard lk(mTransformMutex);
+        const auto flags = composeTransform(transform, scanoutRotation.load());
+        if (auto ret = getSurface(forCursor).setBufferTransform(flags); !ret.ok()) {
             return ::ndk::ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
                                                                       ret.error().message().c_str());
         }
+        mUserTransform[forCursor] = transform;
         return ::ndk::ScopedAStatus::ok();
     }
 
@@ -3035,6 +3117,13 @@ public:
         // the app brought back from the background showed black until the guest drew again, which
         // a guest that redraws only what changes may not do for a long while. Its last source is
         // drawn again instead.
+        //
+        // Either way the frame drawn here may be stale: crosvm skips building frames while no
+        // Surface is attached. Waking it AFTER the redraw has the current frame land on top of the
+        // stale one rather than under it.
+        auto wake = android::base::make_scope_guard([&] {
+            if (!forCursor) noteConsumerArrived();
+        });
         if (!getSurface(forCursor).hasSavedFrame() && mRedrawLastFlip) {
             mRedrawLastFlip(forCursor);
             return ::ndk::ScopedAStatus::ok();
@@ -3055,6 +3144,7 @@ public:
         // dpi/refreshRate aren't tracked here; the app only consumes width/height for letterboxing.
         _aidl_return->dpi = 0;
         _aidl_return->refreshRate = 0;
+        _aidl_return->rotation = static_cast<int32_t>(scanoutRotation.load());
         return ::ndk::ScopedAStatus::ok();
     }
 
@@ -3068,12 +3158,57 @@ public:
 
     void setRedrawLastFlip(std::function<void(bool)> redraw) { mRedrawLastFlip = std::move(redraw); }
 
+    // crosvm's wake-up for "a consumer arrived": an eventfd it owns, written whenever the app
+    // attaches the scanout Surface or asks for its saved frame. crosvm skips frames while nobody
+    // watches, and a guest that has gone idle never flushes again, so without this the arriving
+    // viewer would see whatever was last presented. -1 clears it; the context does that before
+    // crosvm closes the fd, and the mutex keeps a write from racing the clear.
+    void setConsumerEventFd(int fd) {
+        std::lock_guard lk(mConsumerEventMutex);
+        mConsumerEventFd = fd;
+    }
+    uint64_t consumerGeneration() const {
+        return mConsumerGeneration.load(std::memory_order_acquire);
+    }
+    void noteConsumerArrived() {
+        mConsumerGeneration.fetch_add(1, std::memory_order_acq_rel);
+        std::lock_guard lk(mConsumerEventMutex);
+        if (mConsumerEventFd >= 0) {
+            uint64_t one = 1;
+            (void)!write(mConsumerEventFd, &one, sizeof(one));
+        }
+    }
+
+    // A screen's boot fallback (a "#boot" context, see AndroidDisplayContext) presents only while
+    // its primary producer has not presented for kPrimaryHoldNs: the guest's own scanout, once it
+    // exists, owns the window, and the fallback comes back if that scanout goes quiet for good.
+    static constexpr int64_t kPrimaryHoldNs = 2'000'000'000;
+    static int64_t nowNs() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+    }
+    void notePrimaryPresent() { mPrimaryPresentNs.store(nowNs(), std::memory_order_relaxed); }
+    bool primaryActive() const {
+        int64_t last = mPrimaryPresentNs.load(std::memory_order_relaxed);
+        return last != 0 && nowNs() - last < kPrimaryHoldNs;
+    }
+
 private:
     AndroidDisplaySurface mScanout{"scanout"};
     AndroidDisplaySurface mCursor{"cursor"};
     ndk::ScopedFileDescriptor mCursorStream;
     std::function<void(bool)> mRedrawLastFlip;
+    std::atomic<int64_t> mPrimaryPresentNs{0};
+    std::mutex mConsumerEventMutex;
+    int mConsumerEventFd = -1;
+    std::atomic<uint64_t> mConsumerGeneration{0};
 };
+
+// The display services of this process by name: a second context for a name (a "#boot" one) shares
+// the service the app's window was handed to rather than registering another the app never sees.
+std::mutex gDisplayServicesMutex;
+std::unordered_map<std::string, std::shared_ptr<DisplayService>> gDisplayServices;
 
 } // namespace
 
@@ -3095,14 +3230,40 @@ struct AndroidDisplayContext {
     // failed flip destroys the bridge (fallbackToCpu). Recursive: a flip that fails falls back
     // with the lock held.
     std::recursive_mutex bridge_mutex;
+    // "NAME#boot": the boot fallback of the screen of service NAME (crosvm's simplefb bridge, when
+    // the simplefb screen has no exporter of its own): it draws on the CPU path into that screen's
+    // window while the screen's own producer is not presenting, and its frames are dropped otherwise.
+    bool boot = false;
+    bool bootFrameDropped = false;
 
     AndroidDisplayContext(const char* service_name, ErrorCallback cb) : error_callback(cb) {
-        if (!envFlagEnabled("CROSVM_ANDROID_DISPLAY_VULKAN_BLIT", true)) {
+        std::string name(service_name);
+        static constexpr std::string_view kBootSuffix = "#boot";
+        if (name.size() > kBootSuffix.size() && name.ends_with(kBootSuffix)) {
+            name.resize(name.size() - kBootSuffix.size());
+            boot = true;
+        }
+        if (boot) {
+            display_path = DisplayPath::kCpu; // the screen's own producer has the Vulkan bridge
+            LOG(INFO) << "Android display boot fallback for '" << name << "' (CPU path)";
+        } else if (!envFlagEnabled("CROSVM_ANDROID_DISPLAY_VULKAN_BLIT", true)) {
             display_path = DisplayPath::kCpu;
             LOG(INFO) << "Android display path forced to CPU by feature flag";
         } else {
             LOG(INFO) << "Android display path is unprobed";
         }
+        std::lock_guard servicesLock(gDisplayServicesMutex);
+        if (auto found = gDisplayServices.find(name); found != gDisplayServices.end()) {
+            this->disp_service = found->second;
+            // Whichever context came first registered the service; the redraw belongs to the
+            // screen's own producer (the one with the Vulkan bridge), never to its boot fallback.
+            if (!boot) {
+                found->second->setRedrawLastFlip(
+                        [this](bool forCursor) { redrawLastFlip(forCursor); });
+            }
+            return;
+        }
+        service_name = name.c_str();
         auto disp_service = ::ndk::SharedRefBase::make<DisplayService>();
 
         // Register the DisplayService directly to the service manager under `service_name`
@@ -3123,7 +3284,16 @@ struct AndroidDisplayContext {
         }
 
         this->disp_service = disp_service;
-        disp_service->setRedrawLastFlip([this](bool forCursor) { redrawLastFlip(forCursor); });
+        gDisplayServices[name] = disp_service;
+        if (!boot) {
+            disp_service->setRedrawLastFlip([this](bool forCursor) { redrawLastFlip(forCursor); });
+        }
+    }
+
+    // Whether this context's frame is to be dropped: a boot fallback's while the primary presents.
+    bool dropBootFrame() const { return boot && disp_service && disp_service->primaryActive(); }
+    void notePresent() {
+        if (!boot && disp_service) disp_service->notePrimaryPresent();
     }
 
     // drawSavedFrameForSurface on the Vulkan path: the last flipped source into the Surface the app
@@ -3143,7 +3313,14 @@ struct AndroidDisplayContext {
         LOG(INFO) << "display surface " << surface.name() << " redrew its last frame";
     }
 
-    ~AndroidDisplayContext() = default;
+    ~AndroidDisplayContext() {
+        // The service outlives this context (other contexts of the name, the service manager):
+        // its redraw must not call into a context that is gone.
+        if (!boot && disp_service) {
+            disp_service->setRedrawLastFlip(nullptr);
+            disp_service->setConsumerEventFd(-1);
+        }
+    }
 
     VulkanDisplayBridge* getVulkanDisplay() {
         std::lock_guard lk(bridge_mutex);
@@ -3232,6 +3409,11 @@ extern "C" bool get_android_surface_buffer(struct AndroidDisplayContext* ctx,
         return false;
     }
 
+    ctx->bootFrameDropped = ctx->dropBootFrame();
+    if (ctx->bootFrameDropped) {
+        surface->sinkBuffer(out_buffer);
+        return true;
+    }
     auto ret = surface->lock(out_buffer);
     if (!ret.ok()) {
         ctx->errorf("Failed to lock surface %s: %s", surface->name().c_str(),
@@ -3267,12 +3449,23 @@ extern "C" void post_android_surface_buffer(struct AndroidDisplayContext* ctx,
         return;
     }
 
+    if (ctx->bootFrameDropped) {
+        ctx->bootFrameDropped = false;
+        return;
+    }
+    ctx->notePresent();
     auto ret = surface->unlockAndPost();
     if (!ret.ok()) {
         ctx->errorf("Failed to unlock and post for surface %s: %s", surface->name().c_str(),
                     ret.error().message().c_str());
     }
     return;
+}
+
+extern "C" void set_android_scanout_rotation(AndroidDisplayContext* ctx, uint32_t rotation) {
+    if (ctx == nullptr || ctx->disp_service == nullptr) return;
+
+    ctx->disp_service->setScanoutRotation(rotation);
 }
 
 extern "C" void set_android_surface_buffer_format(struct AndroidDisplayContext* ctx,
@@ -3333,8 +3526,21 @@ extern "C" bool android_display_is_vulkan_blit_available(struct AndroidDisplayCo
 // A caller is entitled to skip building the frame on a false, so this must never block or wait: the
 // answer is the current state, and a consumer that arrives a moment later is seen by the next call.
 extern "C" bool android_display_has_consumer(struct AndroidDisplayContext* ctx) {
-    if (ctx == nullptr || ctx->disp_service == nullptr) return false;
+    if (ctx == nullptr || ctx->disp_service == nullptr || ctx->dropBootFrame()) return false;
     return ctx->disp_service->getSurface(/* forCursor= */ false).hasNativeSurface();
+}
+
+// Only the screen's own producer is woken: a "#boot" context presents on a timer and needs no help.
+extern "C" void android_display_set_consumer_event(struct AndroidDisplayContext* ctx, int fd) {
+    if (ctx == nullptr || ctx->boot || ctx->disp_service == nullptr) return;
+    ctx->disp_service->setConsumerEventFd(fd);
+}
+
+// Moves every time the app attaches the scanout Surface or redraws its saved frame: each of those
+// is a viewer arriving, and the bool above cannot show one that arrives while it is already true.
+extern "C" uint64_t android_display_consumer_generation(struct AndroidDisplayContext* ctx) {
+    if (ctx == nullptr || ctx->disp_service == nullptr) return 0;
+    return ctx->disp_service->consumerGeneration();
 }
 
 extern "C" void android_display_release_import(struct AndroidDisplayContext* ctx,
@@ -3356,6 +3562,7 @@ extern "C" bool android_display_flip_to(struct AndroidDisplayContext* ctx,
     if (!ctx || !surface || !rawHandle || !outCompletionFenceFd) return false;
     std::lock_guard lk(ctx->bridge_mutex);
     if (!ctx->vulkan_display || !ctx->vulkanDisplayActive()) return false;
+    ctx->notePresent();
     auto ret = surface->flip(*ctx->vulkan_display, rawHandle);
     if (!ret.ok()) {
         ctx->errorf("Failed to flip imported buffer for surface %s: %s", surface->name().c_str(),
